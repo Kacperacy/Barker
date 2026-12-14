@@ -6,6 +6,7 @@ import { listModerationEvents } from "../database/repositories/moderationEvents"
 import { stopChatLogging } from "../chat/ingest";
 import {
   handleKickSocketEvent,
+  isFatalPusherClose,
   startKickChatSocket,
   stopKickChatSocket,
   type KickSocketLike,
@@ -149,5 +150,39 @@ describe("startKickChatSocket", () => {
       broadcaster_login: "alice",
       action: "chat_clear",
     });
+  });
+
+  const fakeSocket = (): KickSocketLike => ({
+    onopen: null,
+    onmessage: null,
+    onerror: null,
+    onclose: null,
+    send: () => {},
+    close: () => {},
+  });
+
+  test("stops for good when Pusher refuses the app (4000–4099)", async () => {
+    let created = 0;
+    const fake = fakeSocket();
+    await startKickChatSocket({
+      createSocket: () => {
+        created += 1;
+        return fake;
+      },
+      listChannels: () => ["alice"],
+      resolveChatroom: async () => 42,
+    });
+    fake.onopen?.({});
+    fake.onclose?.({ code: 4001, reason: "App key not in this cluster" });
+    expect(isFatalPusherClose(4001)).toBe(true);
+    // No reconnect scheduled: a fresh start is the only way back.
+    await new Promise((done) => setTimeout(done, 20));
+    expect(created).toBe(1);
+  });
+
+  test("keeps reconnecting after an ordinary close", () => {
+    expect(isFatalPusherClose(1006)).toBe(false);
+    expect(isFatalPusherClose(4200)).toBe(false);
+    expect(isFatalPusherClose(undefined)).toBe(false);
   });
 });

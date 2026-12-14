@@ -16,6 +16,13 @@ export const KICK_PUSHER_URL =
 const CHANNEL_URL = "https://kick.com/api/v2/channels";
 const INITIAL_RECONNECT_DELAY = 5000;
 const MAX_RECONNECT_DELAY = 300000;
+// Pusher's close codes 4000–4099 mean "do not reconnect": the app key, cluster
+// or protocol is wrong (e.g. 4001 when Kick retires the key), so retrying only
+// repeats the same refusal.
+export function isFatalPusherClose(code: unknown): boolean {
+  return typeof code === "number" && code >= 4000 && code < 4100;
+}
+
 // A channel whose chatroom could not be resolved is retried on this cadence
 // rather than dropped for the life of the process.
 const RESOLVE_RETRY_MS = 10 * 60 * 1000;
@@ -234,7 +241,6 @@ function connect(): void {
 
   current.onopen = () => {
     if (socket !== current) return;
-    reconnectDelay = INITIAL_RECONNECT_DELAY;
     for (const channel of rooms.keys()) subscribe(current, channel);
     logger.info(`[Kick socket] listening to ${[...rooms.values()].join(", ")}`);
   };
@@ -245,6 +251,16 @@ function connect(): void {
     try {
       frame = JSON.parse(String(event.data));
     } catch {
+      return;
+    }
+    if (frame.event === "pusher:subscription_succeeded") {
+      // Only a working subscription proves the socket is healthy; an open that
+      // is closed right away must keep backing off.
+      reconnectDelay = INITIAL_RECONNECT_DELAY;
+      return;
+    }
+    if (frame.event === "pusher:error") {
+      logger.error(`[Kick socket] Pusher error: ${JSON.stringify(frame.data)}`);
       return;
     }
     if (frame.event === "pusher:ping") {
@@ -261,9 +277,19 @@ function connect(): void {
     logger.error("[Kick socket] socket error:", error);
   };
 
-  current.onclose = () => {
+  current.onclose = (event) => {
     if (socket !== current) return;
+    const { code, reason } = (event ?? {}) as { code?: unknown; reason?: unknown };
     dropConnection();
+    if (isFatalPusherClose(code)) {
+      stopped = true;
+      logger.error(
+        `[Kick socket] closed for good (${String(code)}: ${String(reason ?? "")}); not reconnecting — ` +
+          "message deletions, unbans and chat clears from Kick are not logged until this is fixed",
+      );
+      return;
+    }
+    logger.info(`[Kick socket] closed (${String(code ?? "?")}${reason ? `: ${String(reason)}` : ""})`);
     scheduleReconnect();
   };
 }
