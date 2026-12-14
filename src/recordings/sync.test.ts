@@ -82,6 +82,17 @@ describe("syncRecordingsOnce", () => {
     expect(all.find((row) => row.video_id === "1")?.gone_at).not.toBeNull();
   });
 
+  test("an empty Kick source neither counts as a playlist nor erases a known one", async () => {
+    expect(fromKick([kickVideo(3, "2026-09-24 16:57:47", { source: "" })], "alice")[0]?.sourceUrl).toBeNull();
+    await syncRecordingsOnce({ fetchImpl: kickFetch([kickVideo(3, "2026-09-24 16:57:47")]), readTwitch: async () => [] });
+    await syncRecordingsOnce({
+      fetchImpl: kickFetch([kickVideo(3, "2026-09-24 16:57:47", { source: "" })]),
+      readTwitch: async () => [],
+    });
+    const row = listRecordings([]).recordings.find((entry) => entry.video_id === "3");
+    expect(row?.source_url).toBe("https://stream.kick.com/3/master.m3u8");
+  });
+
   test("a failed read changes nothing", async () => {
     await syncRecordingsOnce({ fetchImpl: kickFetch([kickVideo(2, "2026-09-24 16:57:47")]), readTwitch: twitch });
     await syncRecordingsOnce({ fetchImpl: kickFetch(null), readTwitch: async () => null });
