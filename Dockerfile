@@ -1,5 +1,5 @@
 # Use the official Bun image
-FROM oven/bun:alpine
+FROM oven/bun:1.4.5-alpine
 
 # Set the working directory inside the container
 WORKDIR /app
