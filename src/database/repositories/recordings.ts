@@ -81,7 +81,9 @@ export function syncRecordings(
          category = COALESCE(excluded.category, recordings.category),
          started_at = excluded.started_at,
          duration_seconds = excluded.duration_seconds,
-         source_url = excluded.source_url,
+         -- Kick sometimes lists a recording with an empty source (an in-progress
+         -- VOD); keep the playlist an earlier read had instead of losing it.
+         source_url = COALESCE(excluded.source_url, recordings.source_url),
          thumbnail_url = excluded.thumbnail_url,
          views = excluded.views,
          last_seen_at = excluded.last_seen_at,

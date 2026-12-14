@@ -56,7 +56,8 @@ export function fromKick(raw: unknown[], slug: string): NewRecording[] {
       category: video.categories?.[0]?.name ?? null,
       startedAt: kickTime(video.start_time),
       durationSeconds: video.duration / 1000,
-      sourceUrl: video.source ?? null,
+      // Kick writes "" for a recording it has no playlist for (yet).
+      sourceUrl: video.source || null,
       thumbnailUrl: video.thumbnail?.src ?? null,
       views: video.views ?? null,
     });
