@@ -83,17 +83,19 @@ posting bans into the log. Deliveries are idempotent on the platform's own ids.
 ## Kick chat socket
 
 Kick's webhooks have no event for a deleted message, a lifted ban or a cleared
-chat. Its own chat client learns those from a public, anonymous Pusher socket
-(`chatrooms.<chatroom id>.v2`), and `src/kick/chatSocket.ts` listens to the same
-socket for exactly those three events — `MessageDeletedEvent`,
+chat. Its own chat client learns those from a public realtime socket (Centrifugo,
+channel `chatrooms.<chatroom id>.v2`, anonymous token from `web.kick.com`), and
+`src/kick/chatSocket.ts` listens to the same socket for exactly those three events —
+`MessageDeletedEvent`,
 `UserUnbannedEvent`, `ChatroomClearEvent`. Messages and bans keep coming from the
 signed webhooks, which carry the reason and the moderator.
 
 The chatroom id comes from `kick.com/api/v2/channels/<slug>`, the endpoint Kick's
 site reads; a channel that cannot be resolved is retried every ten minutes. The
 socket is undocumented, so if Kick changes it the log quietly falls back to what
-the webhooks deliver. A deletion names the message but not the moderator, so its
-`actor` is null.
+the webhooks deliver; a close code that means "do not reconnect" stops it with an
+error in the log. A deletion names the message but not the moderator, so its
+`actor` is null. The protocol as observed is in [kick-realtime.md](kick-realtime.md).
 
 ## Endpoints
 
