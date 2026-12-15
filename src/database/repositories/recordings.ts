@@ -81,9 +81,9 @@ export function syncRecordings(
          category = COALESCE(excluded.category, recordings.category),
          started_at = excluded.started_at,
          duration_seconds = excluded.duration_seconds,
-         -- Kick sometimes lists a recording with an empty source (an in-progress
-         -- VOD); keep the playlist an earlier read had instead of losing it.
-         source_url = COALESCE(excluded.source_url, recordings.source_url),
+         -- Kick often lists a recording with an empty source; keep the playlist
+         -- an earlier read had instead of losing it ('' counts as none).
+         source_url = COALESCE(NULLIF(excluded.source_url, ''), NULLIF(recordings.source_url, '')),
          thumbnail_url = excluded.thumbnail_url,
          views = excluded.views,
          last_seen_at = excluded.last_seen_at,
@@ -113,6 +113,21 @@ export function syncRecordings(
       .run(platform, login, now).changes;
   })();
   return { upserted: list.length, gone };
+}
+
+// Video ids of a channel's recordings whose playlist is already known.
+export function recordingsWithSource(
+  platform: Platform,
+  channelLogin: string,
+  db: Database = defaultDb,
+): Set<string> {
+  const rows = db
+    .query(
+      `SELECT video_id FROM recordings
+        WHERE platform = ?1 AND channel_login = ?2 AND source_url IS NOT NULL AND source_url != ''`,
+    )
+    .all(platform, channelLogin.toLowerCase()) as { video_id: string }[];
+  return new Set(rows.map((row) => row.video_id));
 }
 
 export interface ChannelRef {

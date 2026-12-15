@@ -3,17 +3,21 @@ import { env } from "../config";
 import { logger } from "../utils/logger";
 import { chatLogTargets, isChatLoggingEnabled } from "../chat/ingest";
 import { getTwitchArchiveVideos, getTwitchUserId } from "../twitch/api";
-import { syncRecordings, type NewRecording } from "../database/repositories/recordings";
+import { recordingsWithSource, syncRecordings, type NewRecording } from "../database/repositories/recordings";
 import type { Platform } from "../types";
 
 // Keeps the recordings table in step with each platform's own list of VODs for
 // the logged channels:
 //   Kick   — kick.com/api/v2/channels/<slug>/videos, the endpoint Kick's site
 //            reads (the public API has no VODs); it lists what Kick still keeps.
+//            Since late November 2026 the list leaves every `source` empty; the
+//            playlist is only in the single-video endpoint (see kickRecordingUrl).
 //   Twitch — Helix GET /videos?type=archive (official), kept 7–60 days.
 // A failed read changes nothing; only a successful one can mark a recording gone.
 
 const KICK_VIDEOS_URL = "https://kick.com/api/v2/channels";
+const KICK_VIDEO_URL = "https://web.kick.com/api/v1/channels";
+const KICK_USER_AGENT = "Mozilla/5.0 (Barker recordings)";
 
 const kickVideoSchema = z
   .object({
@@ -25,8 +29,12 @@ const kickVideoSchema = z
     views: z.number().nullish(),
     thumbnail: z.object({ src: z.string().nullish() }).nullish(),
     categories: z.array(z.object({ name: z.string() })).nullish(),
+    channel_id: z.number().nullish(),
+    video: z.object({ uuid: z.string().nullish() }).nullish(),
   })
   .passthrough();
+
+const kickVideoDetailSchema = z.object({ data: z.object({ recording_url: z.string().nullish() }) });
 
 // Kick writes "2026-09-24 16:57:47" in UTC without saying so.
 export function kickTime(value: string): string {
@@ -65,21 +73,80 @@ export function fromKick(raw: unknown[], slug: string): NewRecording[] {
   return list;
 }
 
+// Where the single-video endpoint finds each listed recording: Kick's channel
+// id and the video's uuid (not the livestream id the list is keyed by).
+function kickVideoRefs(raw: unknown[]): Map<string, { channelId: number; uuid: string }> {
+  const refs = new Map<string, { channelId: number; uuid: string }>();
+  for (const entry of raw) {
+    const parsed = kickVideoSchema.safeParse(entry);
+    if (!parsed.success) continue;
+    const { id, channel_id: channelId, video } = parsed.data;
+    if (channelId && video?.uuid) refs.set(String(id), { channelId, uuid: video.uuid });
+  }
+  return refs;
+}
+
+// The playlist of one recording, from the endpoint Kick's VOD page reads. It
+// is a public, unsigned IVS URL (with CORS open), and a running stream's
+// recording has one from go-live on. Null when Kick has none or the read fails;
+// "gone" when Kick no longer serves the video (404) — its list keeps showing
+// recordings for days after that, so this is not worth an error or a retry.
+export async function kickRecordingUrl(
+  channelId: number,
+  uuid: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<string | null | "gone"> {
+  try {
+    const res = await fetchImpl(`${KICK_VIDEO_URL}/${channelId}/videos/${encodeURIComponent(uuid)}`, {
+      headers: { Accept: "application/json", "User-Agent": KICK_USER_AGENT },
+    });
+    if (res.status === 404) return "gone";
+    if (!res.ok) {
+      logger.error(`[Recordings] Kick video ${uuid} answered ${res.status}`);
+      return null;
+    }
+    const parsed = kickVideoDetailSchema.safeParse(await res.json());
+    return parsed.success ? parsed.data.data.recording_url || null : null;
+  } catch (error) {
+    logger.error(`[Recordings] Kick video ${uuid} failed:`, error);
+    return null;
+  }
+}
+
+// Videos Kick answered 404 for, so each is asked about once per process.
+const goneKickVideos = new Set<string>();
+
 async function readKick(slug: string, fetchImpl: typeof fetch): Promise<NewRecording[] | null> {
+  let body: unknown;
   try {
     const res = await fetchImpl(`${KICK_VIDEOS_URL}/${encodeURIComponent(slug)}/videos`, {
-      headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0 (Barker recordings)" },
+      headers: { Accept: "application/json", "User-Agent": KICK_USER_AGENT },
     });
     if (!res.ok) {
       logger.error(`[Recordings] Kick list for ${slug} answered ${res.status}`);
       return null;
     }
-    const body: unknown = await res.json();
-    return Array.isArray(body) ? fromKick(body, slug) : null;
+    body = await res.json();
   } catch (error) {
     logger.error(`[Recordings] Kick list for ${slug} failed:`, error);
     return null;
   }
+  if (!Array.isArray(body)) return null;
+
+  const list = fromKick(body, slug);
+  // One extra request per recording, and only until its playlist is known: the
+  // URL does not change once Kick has given it.
+  const known = recordingsWithSource("kick", slug);
+  const refs = kickVideoRefs(body);
+  for (const recording of list) {
+    if (recording.sourceUrl || known.has(recording.videoId)) continue;
+    const ref = refs.get(recording.videoId);
+    if (!ref || goneKickVideos.has(ref.uuid)) continue;
+    const url = await kickRecordingUrl(ref.channelId, ref.uuid, fetchImpl);
+    if (url === "gone") goneKickVideos.add(ref.uuid);
+    else recording.sourceUrl = url;
+  }
+  return list;
 }
 
 async function readTwitch(login: string): Promise<NewRecording[] | null> {
