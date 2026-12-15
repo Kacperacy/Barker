@@ -107,6 +107,12 @@ Kick from `kick.com/api/v2/channels/<slug>/videos` (what Kick still keeps),
 Twitch from Helix `GET /videos?type=archive` (7–60 days). A recording the
 platform stops listing is kept with `gone: true`.
 
+Kick's list has left `source` empty since late November 2026, so a Kick
+recording's playlist comes from `web.kick.com/api/v1/channels/<channel id>/videos/<uuid>`
+(`recording_url`, the endpoint Kick's VOD page reads): a public IVS URL with CORS
+open, present from go-live for a running stream. It is asked for once per
+recording; a 404 means Kick no longer serves that video.
+
 - `GET /api/recordings?channel=kick:<slug>&channel=twitch:<login>` — newest first.
 - `GET /api/recordings/at?t=<unix>&channel=…` — the recordings covering that
   second (60 s slack) with the `offset` into each, plus `live` when the second

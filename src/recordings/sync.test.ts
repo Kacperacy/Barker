@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { runMigrations } from "../database/migrations/index";
 import { db } from "../database/connection";
 import { listRecordings } from "../database/repositories/recordings";
-import { fromKick, kickTime, syncRecordingsOnce, twitchDuration } from "./sync";
+import { fromKick, kickRecordingUrl, kickTime, syncRecordingsOnce, twitchDuration } from "./sync";
 
 // test/setup.ts logs twitch:alice and kick:alice.
 runMigrations();
@@ -97,5 +97,78 @@ describe("syncRecordingsOnce", () => {
     await syncRecordingsOnce({ fetchImpl: kickFetch([kickVideo(2, "2026-09-24 16:57:47")]), readTwitch: twitch });
     await syncRecordingsOnce({ fetchImpl: kickFetch(null), readTwitch: async () => null });
     expect(listRecordings([]).total).toBe(2);
+  });
+
+  // As Kick lists recordings since late November 2026: every source empty, the
+  // playlist only in web.kick.com/api/v1/channels/<channel id>/videos/<uuid>.
+  const PLAYLIST =
+    "https://stream.kick.com/0f3cb0ebce7/ivs/v1/196233775518/veqMWpIh6hmB/2026/12/14/4/4/9zufeQjBtAGp/media/hls/master.m3u8";
+  const listedWithoutSource = (id: number) =>
+    kickVideo(id, "2026-12-14 04:05:03", {
+      source: "",
+      channel_id: 72419502,
+      video: { id: 139394476, live_stream_id: id, uuid: "01a272b9-b598-73f1-bb98-860f98e015a5" },
+    });
+
+  function kickFetchWithDetail(list: unknown[], detail: () => Response) {
+    const calls: string[] = [];
+    const fetchImpl = (async (url: string) => {
+      calls.push(url);
+      return url.includes("web.kick.com") ? detail() : new Response(JSON.stringify(list));
+    }) as unknown as typeof fetch;
+    return { calls, fetchImpl };
+  }
+
+  test("takes the playlist from Kick's single-video endpoint when the list has none, once", async () => {
+    const { calls, fetchImpl } = kickFetchWithDetail([listedWithoutSource(143696816)], () =>
+      Response.json({ data: { id: "01a272b9-b598-73f1-bb98-860f98e015a5", is_live: false, recording_url: PLAYLIST } }),
+    );
+    await syncRecordingsOnce({ fetchImpl, readTwitch: async () => [] });
+    expect(listRecordings([]).recordings[0]?.source_url).toBe(PLAYLIST);
+    expect(calls).toContain(
+      "https://web.kick.com/api/v1/channels/72419502/videos/01a272b9-b598-73f1-bb98-860f98e015a5",
+    );
+
+    // Known now: the next sync reads only the list.
+    calls.length = 0;
+    await syncRecordingsOnce({ fetchImpl, readTwitch: async () => [] });
+    expect(calls.filter((url) => url.includes("web.kick.com"))).toEqual([]);
+    expect(listRecordings([]).recordings[0]?.source_url).toBe(PLAYLIST);
+  });
+
+  test("a recording stored with an empty source gets its playlist on the next sync", async () => {
+    db.query(
+      `INSERT INTO recordings (platform, video_id, channel_login, started_at, duration_seconds, source_url,
+                               first_seen_at, last_seen_at)
+       VALUES ('kick', '143696816', 'alice', '2026-12-14T04:05:03.000Z', 0, '', ?1, ?1)`,
+    ).run("2026-12-14T04:15:52.363Z");
+    const { fetchImpl } = kickFetchWithDetail([listedWithoutSource(143696816)], () =>
+      Response.json({ data: { recording_url: PLAYLIST } }),
+    );
+    await syncRecordingsOnce({ fetchImpl, readTwitch: async () => [] });
+    expect(listRecordings([]).recordings[0]?.source_url).toBe(PLAYLIST);
+  });
+
+  test("a failed single-video read still stores the recording, without a playlist", async () => {
+    const { fetchImpl } = kickFetchWithDetail([listedWithoutSource(143696816)], () =>
+      new Response("nope", { status: 503 }),
+    );
+    await syncRecordingsOnce({ fetchImpl, readTwitch: async () => [] });
+    const row = listRecordings([]).recordings[0];
+    expect(row?.video_id).toBe("143696816");
+    expect(row?.source_url).toBeNull();
+    const empty = (async () => Response.json({ data: { recording_url: "" } })) as unknown as typeof fetch;
+    expect(await kickRecordingUrl(1, "x", empty)).toBeNull();
+  });
+
+  test("a video Kick no longer serves is asked about once", async () => {
+    const { calls, fetchImpl } = kickFetchWithDetail(
+      [{ ...listedWithoutSource(140000000), video: { uuid: "0000-gone" } }],
+      () => Response.json({ message: "not found" }, { status: 404 }),
+    );
+    await syncRecordingsOnce({ fetchImpl, readTwitch: async () => [] });
+    await syncRecordingsOnce({ fetchImpl, readTwitch: async () => [] });
+    expect(calls.filter((url) => url.includes("web.kick.com"))).toHaveLength(1);
+    expect(listRecordings([]).recordings[0]?.source_url).toBeNull();
   });
 });
